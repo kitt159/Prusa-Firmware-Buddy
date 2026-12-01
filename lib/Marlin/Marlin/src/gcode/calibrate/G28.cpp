@@ -100,11 +100,14 @@
 #include <marlin_server.hpp>
 #include <feature/print_status_message/print_status_message_guard.hpp>
 #include <config_store/store_instance.hpp>
+#include <logging/log.hpp>
 
 #include <option/has_ceiling_clearance.h>
 #if HAS_CEILING_CLEARANCE()
   #include <feature/ceiling_clearance/ceiling_clearance.hpp>
 #endif
+
+LOG_COMPONENT_REF(Marlin);
 
 #if HAS_PRECISE_HOMING_COREXY()
 bool corexy_refine_during_G28(float fr_mm_s, const G28Flags &flags);
@@ -1028,16 +1031,20 @@ RefineResult corexy_calibrate_homing_during_G28(float xy_mm_s, const G28Flags &f
   // The first current whose origin calibration passes wins: a higher one is only tried when the
   // lower one fails, see corexy_measure_currents()
   for (const uint16_t current : corexy_measure_currents()) {
+    log_info(Marlin, "homing measurement: current %u mA started", current);
     if (!corexy_sens_calibrate(xy_mm_s, current)) {
+      log_error(Marlin, "homing measurement: sensitivity calibration failed hard");
       return RefineResult::hard_fail;
     }
 
     // After calibrating sensitivity, we need to rehome
     if (!corexy_rehome_xy(xy_mm_s)) {
+      log_error(Marlin, "homing measurement: rehome before origin calibration failed");
       return RefineResult::hard_fail;
     }
 
     result = corexy_calibrate_origin_with_retries(xy_mm_s);
+    log_info(Marlin, "homing measurement: current %u mA origin calibration result %d (0 success, 1 hard fail, 2 refine fail)", current, static_cast<int>(result));
     // Measurement build: go through every current
     // if (result != RefineResult::refine_fail) {
     //   break;
@@ -1054,7 +1061,8 @@ RefineResult corexy_calibrate_homing_during_G28(float xy_mm_s, const G28Flags &f
   // If recalibration was attempted and failed, clear the old (now known-invalid) calibration data.
   // This mostly just removes the green tickmark in calibration menu - even
   // if we kept the data, it would try to recalibrate next time anyway.
-  corexy_clear_homing_calibration();
+  // Measurement build: nothing is stored
+  // corexy_clear_homing_calibration();
 
   return RefineResult::refine_fail;
 }

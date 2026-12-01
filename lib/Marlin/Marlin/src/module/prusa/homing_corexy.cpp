@@ -45,6 +45,7 @@
 #include <feature/phase_stepping/phase_stepping.hpp>
 #include <feature/input_shaper/input_shaper_config.hpp>
 #include <config_store/store_instance.hpp>
+#include <logging/log.hpp>
 #include <metric.h>
 #include <cmath_ext.h>
 #include <option/has_toolchanger.h>
@@ -54,6 +55,8 @@
 #endif
 
 #pragma GCC diagnostic warning "-Wdouble-promotion"
+
+LOG_COMPONENT_REF(Marlin);
 
 // Outward measurement flex allowance (in phase cycles) for long, flexing gantries. Defined per
 // printer in Configuration_<printer>_adv.h; rigid frames leave it at 0.
@@ -99,6 +102,9 @@ namespace internal {
     uint8_t probe_id = 0; ///< Probe id for metric cross-referencing
     uint8_t refine_id = 0; ///< Refine count for metric cross-referencing
     uint8_t cal_id = 0; ///< Calibration count for metric cross-referencing
+#if HAS_TRINAMIC && defined(XY_HOMING_MEASURE_SENS_MIN)
+    std::optional<CoreXYHomeTMCSens> measured_sens; ///< Measurement build: the calibrated sensitivity lives here instead of the config store
+#endif
 } // namespace internal
 
 /**
@@ -334,6 +340,8 @@ static bool measure_axis_distance(const AxisEnum axis, const ab_steps_t origin_s
     plan_raw_move(target_mm, target_pos_msteps, params.feedrate);
     const uint8_t hit = endstops.trigger_state();
     endstops.not_homing();
+    // the driver keeps the last step period for 2^20 of its clock cycles after the motor stops
+    const uint32_t stop_tstep = axis_stepper.TSTEP();
 
     abce_steps_t hit_steps;
     MachinePosXYZE hit_mm;
@@ -352,6 +360,7 @@ static bool measure_axis_distance(const AxisEnum axis, const ab_steps_t origin_s
     // move back to starting point
     plan_raw_move(initial_mm, initial_pos_msteps, fr_mm_s);
     if (planner.draining()) {
+        log_error(Marlin, "probe aborted");
         return false;
     }
 
@@ -369,6 +378,9 @@ static bool measure_axis_distance(const AxisEnum axis, const ab_steps_t origin_s
 
     metric_record_custom(&metric_phxy_meas, ",a=%u,dir=%i p=%u,s=%li,d=%.3f",
         axis, dist >= 0 ? 1 : -1, internal::probe_id, (long)m_steps, (double)m_dist);
+
+    log_info(Marlin, "probe sens:%d current:%u origin A:%ld B:%ld steps:%ld hit:%u stop tstep:%lu",
+        params.sensitivity, params.current, (long)origin_steps.a, (long)origin_steps.b, (long)m_steps, hit ? 1u : 0u, (unsigned long)stop_tstep);
 
     return hit;
 }
@@ -414,7 +426,7 @@ static bool measure_axis_distance(const AxisEnum axis, const ab_steps_t origin_s
 
 #if HAS_TRINAMIC && defined(XY_HOMING_MEASURE_SENS_MIN)
     // get paramers from calibration
-    const CoreXYHomeTMCSens calibrated_sens = config_store().corexy_home_tmc_sens.get();
+    const CoreXYHomeTMCSens calibrated_sens = internal::measured_sens.value_or(config_store().corexy_home_tmc_sens.get());
     if (calibrated_sens.uninitialized()) {
         bsod("axis measurement without calibration");
     }
@@ -507,6 +519,9 @@ static bool measure_phase_cycles(const AxisEnum axis, const ab_grid_t &ab_off, x
         + static_cast<int32_t>(XY_HOMING_GANTRY_FLEX_CYCLES * phase_cycle_steps(axis));
     const int32_t measure_acc_steps = static_cast<int32_t>(travel_accel_distance(fr_mm_s)
         * std::numbers::sqrt2_v<float> / planner.mm_per_step[axis]);
+
+    log_info(Marlin, "point (%ld,%ld) expected steps -:%ld +:%ld tolerance -%ld +%ld",
+        (long)ab_off[0], (long)ab_off[1], (long)exp_dist_steps[0], (long)exp_dist_steps[1], (long)measure_eps_steps, (long)measure_eps_steps_max);
 
     // keep the average of at least n values having less than max_err of separation between each
     ab_steps_t p_steps[measure_probe_n];
@@ -944,14 +959,17 @@ bool corexy_rehome_xy(float fr_mm_s) {
 
     if (ENABLED(HOME_Y_BEFORE_X)) {
         if (!homeaxis(Y_AXIS, fr_mm_s, false, nullptr, false)) {
+            log_error(Marlin, "rehome failed on axis Y");
             return false;
         }
     }
     if (!homeaxis(X_AXIS, fr_mm_s, false, nullptr, false)) {
+        log_error(Marlin, "rehome failed on axis X");
         return false;
     }
     if (DISABLED(HOME_Y_BEFORE_X)) {
         if (!homeaxis(Y_AXIS, fr_mm_s, false, nullptr, false)) {
+            log_error(Marlin, "rehome failed on axis Y");
             return false;
         }
     }
@@ -1025,6 +1043,10 @@ static bool corexy_rehome_and_phase(MachinePosXYZE &origin_pos, ab_steps_t &orig
         bsod("phase alignment failed");
     }
 
+    // these only shift between two rehomes when a motor lost steps or the coarse home landed elsewhere
+    log_info(Marlin, "origin after %s, steps from startup A:%ld B:%ld", rehome ? "rehome" : "reposition",
+        (long)stepper.position_from_startup(A_AXIS), (long)stepper.position_from_startup(B_AXIS));
+
     return true;
 }
 
@@ -1091,10 +1113,15 @@ static bool measure_calibrate_walk(float &score, AxisEnum measured_axis,
             }
         }
 
+        log_info(Marlin, "walk sens:%d dir:%ld valid probes:%u/%u accepted steps:%ld..%ld", params.sensitivity, (long)a_dir,
+            (unsigned)p_steps_cnt, (unsigned)measure_probes, (long)measure_min_dist, (long)measure_max_dist);
+
         if (p_steps_cnt >= 3) {
             // calculate a score based on central phase deviation independently per-direction
             std::sort(&p_steps_buf[0], &p_steps_buf[p_steps_cnt]);
             const int32_t steps_med = p_steps_buf[p_steps_cnt / 2];
+            log_info(Marlin, "walk sens:%d dir:%ld steps min:%ld median:%ld max:%ld", params.sensitivity, (long)a_dir,
+                (long)p_steps_buf[0], (long)steps_med, (long)p_steps_buf[p_steps_cnt - 1]);
             for (size_t i = 0; i != p_steps_cnt; ++i) {
                 const int32_t p_off = abs(steps_med - p_steps_buf[i]) * 4 / phase_cycle_steps(measured_axis);
                 const float p_score = 1.f / std::pow(1.f + p_off, score_exp);
@@ -1126,12 +1153,19 @@ static bool measure_calibrate_sens(CoreXYHomeTMCSens &calibrated_sens,
     Score scores[slots];
     size_t score_cnt = 0;
 
+    // the stop tstep of a probe that hit the wall differs from the nominal cruise tstep by as much as the driver clock differs from the assumed one
+    const float motor_feedrate_mm_s = params.feedrate * std::numbers::sqrt2_v<float>;
+    log_info(Marlin, "sens calibration current:%u feedrate:%.1f tcoolthrs:%lu nominal cruise tstep:%lu", current, (double)params.feedrate,
+        (unsigned long)get_homing_stall_threshold_xy(motor_feedrate_mm_s),
+        (unsigned long)tmc_feedrate_to_period(measured_axis, stepper_axis(measured_axis).microsteps(), motor_feedrate_mm_s, planner.settings.axis_steps_per_mm[measured_axis]));
+
     for (int8_t sens = XY_HOMING_MEASURE_SENS_MIN; sens <= XY_HOMING_MEASURE_SENS_MAX; ++sens) {
         MachinePosXYZE origin_pos;
         ab_steps_t origin_steps;
 
         // reposition parallel to the origin to our probing point
         if (!corexy_rehome_and_phase(origin_pos, origin_steps, fr_mm_s, rehome)) {
+            log_error(Marlin, "sens calibration: repositioning failed before sens %d", sens);
             return false;
         }
 
@@ -1139,6 +1173,7 @@ static bool measure_calibrate_sens(CoreXYHomeTMCSens &calibrated_sens,
         params.sensitivity = sens;
         float score;
         if (!measure_calibrate_walk(score, measured_axis, origin_steps, fr_mm_s, params)) {
+            log_error(Marlin, "sens calibration: walk aborted at sens %d", sens);
             if (planner.draining()) {
                 return false;
             }
@@ -1153,6 +1188,7 @@ static bool measure_calibrate_sens(CoreXYHomeTMCSens &calibrated_sens,
         rehome = true;
     }
     if (!score_cnt) {
+        log_error(Marlin, "sens calibration: no sensitivity could be scored");
         return false;
     }
 
@@ -1208,13 +1244,20 @@ bool corexy_sens_calibrate(const float fr_mm_s, const uint16_t current) {
 
     SERIAL_ECHOLN("recalibrating homing sensitivity");
 
+    const CoreXYHomeTMCSens stored_sens = config_store().corexy_home_tmc_sens.get();
+    const CoreXYGridOrigin stored_origin = config_store().corexy_grid_origin.get();
+    log_info(Marlin, "stored calibration sens:%d current:%u score:%.4f origin A:%.2f B:%.2f", stored_sens.sensitivity, stored_sens.current,
+        (double)stored_sens.score, (double)stored_origin.origin[A_AXIS], (double)stored_origin.origin[B_AXIS]);
+
     CoreXYHomeTMCSens calibrated_sens;
     if (!measure_calibrate_sens(calibrated_sens, measured_axis, fr_mm_s, current)) {
         SERIAL_ECHOLNPAIR("home sensitivity calibration failed");
         return false;
     }
 
-    config_store().corexy_home_tmc_sens.set(calibrated_sens);
+    // Measurement build: nothing is stored
+    // config_store().corexy_home_tmc_sens.set(calibrated_sens);
+    internal::measured_sens = calibrated_sens;
     return true;
 }
 
@@ -1248,6 +1291,15 @@ bool corexy_home_refine(float fr_mm_s, CoreXYCalibrationMode mode) {
     // reset previous home state
     internal::home_unstable = false;
     ++internal::refine_id;
+
+#if HAS_TRINAMIC && defined(XY_HOMING_MEASURE_SENS_MIN)
+    // Measurement build: the measured sensitivity only belongs to the origin calibrated right after it,
+    // refining against the stored origin needs the stored sensitivity
+    if (mode == CoreXYCalibrationMode::disallow) {
+        internal::measured_sens.reset();
+    }
+    log_info(Marlin, "home refine mode:%d measured sens in use:%u", static_cast<int>(mode), internal::measured_sens ? 1u : 0u);
+#endif
 
     // reposition parallel to the origin to our probing point
     MachinePosXYZE origin_pos;
@@ -1310,7 +1362,8 @@ bool corexy_home_refine(float fr_mm_s, CoreXYCalibrationMode mode) {
             calibrated_origin.origin[axis] = origin[axis];
             calibrated_origin.distance[axis] = distance[axis];
         }
-        config_store().corexy_grid_origin.set(calibrated_origin);
+        // Measurement build: nothing is stored
+        // config_store().corexy_grid_origin.set(calibrated_origin);
     } else if (calibrated_origin.uninitialized()) {
         // we have no origin, but calibration was explicitly disabled
 #if !HAS_TOOLCHANGER()
