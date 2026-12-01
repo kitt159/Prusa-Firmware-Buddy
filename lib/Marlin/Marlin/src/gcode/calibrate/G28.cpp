@@ -1038,9 +1038,10 @@ RefineResult corexy_calibrate_homing_during_G28(float xy_mm_s, const G28Flags &f
     }
 
     result = corexy_calibrate_origin_with_retries(xy_mm_s);
-    if (result != RefineResult::refine_fail) {
-      break;
-    }
+    // Measurement build: go through every current
+    // if (result != RefineResult::refine_fail) {
+    //   break;
+    // }
   }
 #else
   result = corexy_calibrate_origin_with_retries(xy_mm_s);
